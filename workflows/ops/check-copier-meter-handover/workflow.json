@@ -1,0 +1,500 @@
+{
+  "name": "Check copier meter continuity before a new billing period",
+  "nodes": [
+    {
+      "id": "cfdb093f-acfa-5455-97d0-bb09081f6bec",
+      "name": "Start a private review",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "parameters": {},
+      "position": [
+        0,
+        80
+      ]
+    },
+    {
+      "id": "0ebb2d49-53e7-592b-8b6d-4a1129c79172",
+      "name": "Paste CSV snapshots",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "parameters": {
+        "mode": "manual",
+        "assignments": {
+          "assignments": [
+            {
+              "name": "previous",
+              "id": "73ee2ba7-a7b8-53d7-bf2c-bfde7c8fabe6",
+              "type": "string",
+              "value": "id,date,serial,closing\nA,20270101,M1,455\nB,20270101,M2,200\nC,20270101,M3,990\nD,20270101,M4,100\nE,20270101,M5,170\nG,20270101,M7,9"
+            },
+            {
+              "name": "current",
+              "id": "39d9e3af-309a-5261-9b08-8fdefc5f790d",
+              "type": "string",
+              "value": "id,date,serial,opening,origin\nA,20270101,M1,455,actual\nB,20270101,M2,202,actual\nC,20270101,N3,0,actual\nD,20270102,M4,100,actual\nF,20270101,M6,10,actual\nG,20270101,M7,9,estimate"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "position": [
+        260,
+        80
+      ]
+    },
+    {
+      "id": "1b348aa4-a511-5a86-a8a2-eee2a642076b",
+      "name": "Validate rows and keys",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "parameters": {
+        "jsCode": "// Parse authorized CSV snapshots locally. No network or disk calls.\nconst input=$input.first().json;\nfunction fail(msg){throw Error(msg)}\nfunction readCSV(field,headers,cap,optional=false) {\n const text=input[field];\n if (typeof text!=='string') fail('Use a text value for '+field+'.');\n if (text.length>4000000) fail('Split '+field+' into files of at most 4 million characters.');\n if (!text.trim()&&optional) return [];\n const lines=text.replace(/^\\uFEFF/,'').split(/\\r\\n|\\n|\\r/);\n if (!lines[0].trim()) fail('Paste '+field+' including the header row.');\n const delim=[',',';','\\t'].filter(d=>lines[0].includes(d));\n if(delim.length!==1) fail('Use one consistent delimiter in '+field+'.');\n const sep=delim[0];\n function cells(line,row){\n  const values=[];let s='',quoted=false,closed=false;\n  for(let i=0;i<line.length;i++){\n   const ch=line[i];\n   if(quoted){\n    if(ch!=='\"')s+=ch;\n    else if(line[i+1]==='\"'){s+='\"';i++}\n    else {quoted=false;closed=true}\n   }else if(ch===sep){values.push(s.trim());s='';closed=false}\n   else if(ch==='\"'&&!s&&!closed)quoted=true;\n   else if(ch==='\"'||closed)fail('Check quoting in '+field+' on line '+row+'.');\n   else s+=ch;\n  }\n  if(quoted)fail('Use one record per line in '+field+' on line '+row+'.');\n  values.push(s.trim());return values;\n }\n const keys=cells(lines[0],1).map(s=>s.toLowerCase());\n if(keys.length!==headers.length||headers.some(k=>!keys.includes(k)))fail('Use these columns only in '+field+' — '+headers.join(', ')+'.');\n const records=[],seen=new Set();\n for(let i=1;i<lines.length;i++){\n  if(!lines[i].trim())continue;\n  if(records.length>=cap)fail('Split '+field+' into groups of at most '+cap+' data rows.');\n  const parts=cells(lines[i],i+1);\n  if(parts.length!==keys.length)fail('Check the number of columns in '+field+' on line '+(i+1)+'.');\n  const obj=Object.fromEntries(keys.map((k,j)=>[k,parts[j]]));\n  for(const name of keys){\n   const v=obj[name],issue=field+' line '+(i+1)+' ('+name+').';\n   if(!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/.test(v))fail('Use plain non-empty keys, numbers or codes in '+issue);\n   if(['date','notice','pickup','from','billedend'].includes(name)){\n    const dt=new Date(Date.UTC(+v.slice(0,4),+v.slice(4,6)-1,+v.slice(6)));\n    if(!/^20[0-9]{6}$/.test(v)||!Number.isFinite(+dt)||dt.toISOString().slice(0,10).replace(/-/g,'')!==v)fail('Use real dates YYYYMMDD in '+issue);\n   }\n   if(['opening','closing'].includes(name)&&!/^(0|[1-9][0-9]{0,8})$/.test(v))fail('Use a whole reading in '+issue);\n   if(name==='origin'&&!['actual','estimate','reset'].includes(v))fail('Expected actual, estimate or reset at '+issue);\n   if(name==='rule'&&!['pickup','notice'].includes(v))fail('Confirm the cutoff at '+issue);\n   if(name==='digest'&&!/^[a-f0-9]{64}$/.test(v))fail('Use a lowercase SHA-256 digest in '+issue);\n   if(['units','pack','moq','cents','shipping','days','due'].includes(name)){\n    if(!/^(?:0|[1-9]\\d{0,6})$/.test(v)||Number(v)>999999||!Number(v)&&!['shipping','days','moq','due'].includes(name))fail('Use whole counts or cents up to 999999 in '+issue);\n    obj[name]=Number(v);\n   }\n   if(name==='currency'&&!/^(USD|EUR|GBP|CAD|AUD)$/.test(v))fail('Use one supported two-decimal currency in '+issue);\n  }\n  const key=JSON.stringify([obj.id||obj.sku,obj.vendor]);\n  if(seen.has(key))fail('Remove duplicate keys in '+field+' on line '+(i+1)+'.');\n  seen.add(key);\n  records.push(obj);\n }\n if(!records.length&&!optional)fail('Add at least one data row in '+field+'.');\n return records;\n}\ntry {\n const previous=readCSV(\"previous\",[\"id\", \"date\", \"serial\", \"closing\"],2000);\n const current=readCSV(\"current\",[\"id\", \"date\", \"serial\", \"opening\", \"origin\"],2000);\n return [{json:{ok:true,previous,current}}];\n}catch(e){return [{json:{ok:false,fix:e.message}}]}"
+      },
+      "position": [
+        560,
+        80
+      ]
+    },
+    {
+      "id": "b6e2c9f5-f30f-506b-8d7f-d73b5b661a1d",
+      "name": "Are inputs valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "0e0b00a0-d57c-5e8e-891c-61dd7a3b0c16",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "position": [
+        820,
+        80
+      ]
+    },
+    {
+      "id": "3de51f7c-bf7b-5d55-a2a0-35757920128c",
+      "name": "Show how to fix input",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "parameters": {
+        "errorType": "errorMessage",
+        "errorMessage": "={{ $json.fix }}"
+      },
+      "position": [
+        1110,
+        424
+      ]
+    },
+    {
+      "id": "f790910b-64c1-50b5-8445-c8c98d6d6dc1",
+      "name": "Reconcile meter boundaries",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "parameters": {
+        "jsCode": "const {previous,current}=$input.first().json;\nconst a=new Map(previous.map(x=>[x.id,x])), b=new Map(current.map(x=>[x.id,x]));\nconst rows=[], summary={aligned:0,gap:0,replaced:0,boundary:0,missing:0,added:0,confirm:0};\nfor (const id of new Set([...a.keys(),...b.keys()])){\n const x=a.get(id), y=b.get(id);\n const task=!x?'added':!y?'missing':x.date!==y.date?'boundary':x.serial!==y.serial?'replaced':y.origin!=='actual'?'confirm':x.closing!==y.opening?'gap':'aligned';\n summary[task]++;\n rows.push({id,task,prior:x?.closing??'NA',next:y?.opening??'NA',change:['gap','aligned'].includes(task)?Number(y.opening)-Number(x.closing):'NA',action:({added:'Confirm first reading',missing:'Locate removal ticket',replaced:'Request both readings',boundary:'Reconcile dates',confirm:'Verify source',gap:'Check reading history',aligned:'Retain evidence'})[task]});\n}\nreturn [{json:{decision:rows.length===summary.aligned?'aligned':'review',rows,summary}}];\n"
+      },
+      "position": [
+        1130,
+        64
+      ]
+    },
+    {
+      "id": "d8f1b115-2c52-5971-bb86-3abd0f427ac9",
+      "name": "Split review lines",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "parameters": {
+        "fieldToSplitOut": "rows",
+        "include": "selectedOtherFields",
+        "options": {},
+        "fieldsToInclude": "decision"
+      },
+      "position": [
+        1460,
+        64
+      ]
+    },
+    {
+      "id": "36a54cf9-8e96-5e5b-ad90-6c0ff94ceb14",
+      "name": "Select shareable columns",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "name": "decision",
+              "id": "d35db8e1-bdfc-523e-874d-301f1bd6815c",
+              "type": "string",
+              "value": "={{ String($json.decision) }}"
+            },
+            {
+              "name": "id",
+              "id": "b4704e0a-ce85-50f7-ab91-0187865d9402",
+              "type": "string",
+              "value": "={{ String($json.rows.id) }}"
+            },
+            {
+              "name": "task",
+              "id": "31e18b2f-faa1-55ea-bc64-737e095be892",
+              "type": "string",
+              "value": "={{ String($json.rows.task) }}"
+            },
+            {
+              "name": "prior",
+              "id": "c7afe9cb-beed-5eea-b2ac-ca9111546634",
+              "type": "string",
+              "value": "={{ String($json.rows.prior) }}"
+            },
+            {
+              "name": "next",
+              "id": "43f7a04a-a6b4-5ff7-972e-40700e739e88",
+              "type": "string",
+              "value": "={{ String($json.rows.next) }}"
+            },
+            {
+              "name": "change",
+              "id": "fcc426df-caaf-54cd-aa8e-0bec8b1b8374",
+              "type": "string",
+              "value": "={{ String($json.rows.change) }}"
+            },
+            {
+              "name": "action",
+              "id": "6ec427e4-3e80-5fa3-ac97-d682d6824034",
+              "type": "string",
+              "value": "={{ String($json.rows.action) }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "position": [
+        1730,
+        64
+      ]
+    },
+    {
+      "id": "01a0b07a-e959-5668-80df-489e1d5184d1",
+      "name": "Download decisions",
+      "type": "n8n-nodes-base.convertToFile",
+      "typeVersion": 1.1,
+      "parameters": {
+        "operation": "csv",
+        "options": {
+          "fileName": "meters-decisions.csv",
+          "headerRow": true
+        }
+      },
+      "position": [
+        2000,
+        64
+      ]
+    },
+    {
+      "id": "ff60402c-2cec-5a1e-8b25-26b0b8f94f48",
+      "name": "Remove identifiers",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "name": "decision",
+              "id": "d35db8e1-bdfc-523e-874d-301f1bd6815c",
+              "type": "string",
+              "value": "={{ String($json.decision) }}"
+            },
+            {
+              "name": "aligned",
+              "id": "aec98f3f-b6b6-5e96-8d44-60d5c72375e2",
+              "type": "string",
+              "value": "={{ String($json.summary.aligned) }}"
+            },
+            {
+              "name": "gap",
+              "id": "2a2c751f-1f99-51b3-84f5-fb0c6ddcefd2",
+              "type": "string",
+              "value": "={{ String($json.summary.gap) }}"
+            },
+            {
+              "name": "replaced",
+              "id": "ee1f2a74-0df7-589b-be35-d70bd8a1dd56",
+              "type": "string",
+              "value": "={{ String($json.summary.replaced) }}"
+            },
+            {
+              "name": "boundary",
+              "id": "05659ac0-8f3f-53ee-94a9-46cafb4b5c55",
+              "type": "string",
+              "value": "={{ String($json.summary.boundary) }}"
+            },
+            {
+              "name": "missing",
+              "id": "c595db5a-a366-5bf1-b57a-bcc8a8939e2d",
+              "type": "string",
+              "value": "={{ String($json.summary.missing) }}"
+            },
+            {
+              "name": "added",
+              "id": "3c7394d6-7385-5c23-b157-d00f40e6aaa2",
+              "type": "string",
+              "value": "={{ String($json.summary.added) }}"
+            },
+            {
+              "name": "confirm",
+              "id": "2e9740b8-08d6-580a-ba4f-61f48ae62090",
+              "type": "string",
+              "value": "={{ String($json.summary.confirm) }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "position": [
+        1460,
+        540
+      ]
+    },
+    {
+      "id": "da774025-d6ea-5bde-b73d-663523ddc6ab",
+      "name": "Download totals",
+      "type": "n8n-nodes-base.convertToFile",
+      "typeVersion": 1.1,
+      "parameters": {
+        "operation": "csv",
+        "options": {
+          "fileName": "meters-totals.csv",
+          "headerRow": true
+        }
+      },
+      "position": [
+        1740,
+        540
+      ]
+    },
+    {
+      "id": "01409645-8b64-5aef-b40e-0b7890928564",
+      "name": "How it works",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -770,
+        -340
+      ],
+      "parameters": {
+        "color": 1,
+        "width": 660,
+        "height": 1300,
+        "content": "### How it works\nFind unexplained usage between two period exports before challenging an invoice. This workflow does not determine the amount owed.\n\n### Setup\n1. Run the synthetic sample manually. No account connection is needed. Open **Download decisions** and **Download totals**. Expect one aligned interval, a two-copy gap on B, one replacement, a date issue, one missing device, one addition and an estimate.\n2. Save your own private copy. In **Paste CSV snapshots** replace every sample with an authorized snapshot including headers. Use a stable ID for each site, printer position and channel. Use the same exclusive close / inclusive open boundary date YYYYMMDD and the serial of the actual device. Opening origin can be actual, estimate or reset. Keep only authorized codes.\n3. Run again and save both CSV files before leaving. Keep all identifiers private. Check the execution storage settings on your own instance.\n\n### Customization\nObtain a device handover or a reset record for flagged changes. Save the verified end snapshot as next month’s starting reference.\n\nTested with n8n 2.49.7."
+      }
+    },
+    {
+      "id": "c6edc117-1364-570b-a88a-0c486276665b",
+      "name": "Prepare the inputs",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -70,
+        -275
+      ],
+      "parameters": {
+        "color": 5,
+        "width": 550,
+        "height": 625,
+        "content": "### Prepare the inputs\nUse 1 to 2,000 rows per field. Comma, semicolon or tab. One record per line. Keep IDs as text. Use alphanumeric codes starting with a letter or digit. Dots, hyphens, colons and underscores can follow."
+      }
+    },
+    {
+      "id": "7998265c-fdc5-58f9-986e-25989bf3f0c3",
+      "name": "Stop early",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        495,
+        -275
+      ],
+      "parameters": {
+        "color": 3,
+        "width": 525,
+        "height": 625,
+        "content": "### Stop early\nEmpty input, duplicate keys, invalid values and wrong headers go to a clear error. No files are created on this branch."
+      }
+    },
+    {
+      "id": "30af766a-6cd5-5d6e-a0e4-189993bf5af5",
+      "name": "Read the decision",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1040,
+        -275
+      ],
+      "parameters": {
+        "color": 6,
+        "width": 330,
+        "height": 625,
+        "content": "### Read the decision\nCheck each flag before changing source records. Absence alone never proves removal."
+      }
+    },
+    {
+      "id": "5cfc9309-7755-569b-82d2-0d9f47de6e7b",
+      "name": "Private detail",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1395,
+        -275
+      ],
+      "parameters": {
+        "color": 4,
+        "width": 835,
+        "height": 625,
+        "content": "### Private detail\nDownload this CSV for line-by-line review. Import text columns as text to preserve leading zeroes. Keep the report inside the authorized team."
+      }
+    },
+    {
+      "id": "f1a29745-df31-582e-84f0-431982b1a54a",
+      "name": "Summary",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1395,
+        380
+      ],
+      "parameters": {
+        "color": 2,
+        "width": 835,
+        "height": 480,
+        "content": "### Summary\nCounts exclude all IDs. Reconcile them with the decision file before sharing."
+      }
+    }
+  ],
+  "connections": {
+    "Start a private review": {
+      "main": [
+        [
+          {
+            "node": "Paste CSV snapshots",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Paste CSV snapshots": {
+      "main": [
+        [
+          {
+            "node": "Validate rows and keys",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate rows and keys": {
+      "main": [
+        [
+          {
+            "node": "Are inputs valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split review lines": {
+      "main": [
+        [
+          {
+            "node": "Select shareable columns",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Select shareable columns": {
+      "main": [
+        [
+          {
+            "node": "Download decisions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Remove identifiers": {
+      "main": [
+        [
+          {
+            "node": "Download totals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Are inputs valid?": {
+      "main": [
+        [
+          {
+            "node": "Reconcile meter boundaries",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Show how to fix input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reconcile meter boundaries": {
+      "main": [
+        [
+          {
+            "node": "Split review lines",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Remove identifiers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "active": false
+}
